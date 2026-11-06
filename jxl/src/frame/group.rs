@@ -6,7 +6,6 @@
 use jxl_simd::{F32SimdVec, I32SimdVec, SimdDescriptor, SimdMask, simd_function};
 use jxl_transforms::transform::*;
 use jxl_transforms::transform_map::*;
-use num_traits::Float;
 
 use crate::bit_reader::BitReader;
 use crate::entropy_coding::decode::{Codes, Histograms, SymbolReader, unpack_signed};
