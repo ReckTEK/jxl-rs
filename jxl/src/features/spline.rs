@@ -40,7 +40,7 @@ impl Point {
         Point { x, y }
     }
     fn abs(&self) -> f32 {
-        self.x.hypot(self.y)
+        libm::hypotf(self.x, self.y)
     }
 }
 
@@ -693,7 +693,7 @@ impl Splines {
             .max_by(|a, b| a.total_cmp(b))
             .unwrap();
         let max_distance =
-            (-2.0 * sigma * sigma * (0.1f32.ln() * distance_exp - max_color.ln())).sqrt();
+            (-2.0 * sigma * sigma * (libm::logf(0.1f32) * distance_exp - libm::logf(max_color))).sqrt();
         let segment = SplineSegment {
             center_x: center.x,
             center_y: center.y,

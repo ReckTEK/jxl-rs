@@ -106,10 +106,11 @@ pub trait F32SimdVec:
 
     fn zero(d: Self::Descriptor) -> Self;
 
+    /// Computes `self * mul + add`, rounding the product first, then the sum, on every instruction set. (ReckTEK fork: a
+    /// fused multiply-add on some sets and not others gave different bytes on different machines.)
     fn mul_add(self, mul: Self, add: Self) -> Self;
 
-    /// Computes `add - self * mul`, equivalent to `self * (-mul) + add`.
-    /// Uses fused multiply-add with negation when available (FMA3 fnmadd).
+    /// Computes `add - self * mul`, rounding the product first, on every instruction set.
     fn neg_mul_add(self, mul: Self, add: Self) -> Self;
 
     // Requires `mem.len() >= Self::LEN` or it will panic.

@@ -1716,7 +1716,7 @@ fn create_icc_lut_atob_tag_for_xyb(tags: &mut Vec<u8>) -> Result<(), Error> {
     // Each curve: 12 + 5*4 = 32 bytes
     let scale = xyb_scale();
     for i in 0..3 {
-        let b = -XYB_OFFSET[i] - NEG_OPSIN_ABSORBANCE_BIAS_RGB[i].cbrt();
+        let b = -XYB_OFFSET[i] - libm::cbrtf(NEG_OPSIN_ABSORBANCE_BIAS_RGB[i]);
         let params = [
             3.0,                      // gamma
             1.0 / scale[i],           // a
@@ -1856,7 +1856,7 @@ fn create_icc_lut_atob_tag_for_hdr(
                     if v <= DELTA * DELTA * DELTA {
                         v * (1.0 / (3.0 * DELTA * DELTA)) + 4.0 / 29.0
                     } else {
-                        v.cbrt()
+                        libm::cbrtf(v)
                     }
                 });
                 tags.extend_from_slice(&[

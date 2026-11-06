@@ -93,10 +93,10 @@ pub fn pq_to_linear_precise(intensity_target: f32, samples: &mut [f32]) {
         }
 
         let a = s.abs() as f64;
-        let xp = a.powf(PQ_M2.recip());
+        let xp = libm::pow(a, PQ_M2.recip());
         let num = (xp - PQ_C1).max(0.0);
         let den = PQ_C2 - PQ_C3 * xp;
-        let y = (num / den).powf(PQ_M1.recip());
+        let y = libm::pow(num / den, PQ_M1.recip());
         *s = ((y * mult) as f32).copysign(*s);
     }
 }
@@ -156,7 +156,7 @@ fn hlg_ootf_inner_vec<D: SimdDescriptor>(
 
 #[inline]
 pub fn hlg_system_gamma(intensity_display: f32) -> f32 {
-    (1.2f64 * 1.111f64.powf((intensity_display as f64 / 1e3).log2())) as f32
+    (1.2f64 * libm::pow(1.111f64, libm::log2(intensity_display as f64 / 1e3))) as f32
 }
 
 #[inline(always)]
@@ -382,10 +382,10 @@ mod test {
             }
 
             let a = s.abs() as f64;
-            let xp = (a * mult).powf(PQ_M1);
+            let xp = libm::pow(a * mult, PQ_M1);
             let num = PQ_C1 + xp * PQ_C2;
             let den = 1.0 + xp * PQ_C3;
-            let e = (num / den).powf(PQ_M2);
+            let e = libm::pow(num / den, PQ_M2);
             *s = (e as f32).copysign(*s).clamp(0.0, 1.0);
         }
     }
@@ -455,7 +455,7 @@ mod test {
             let dg = *g as f64;
             let db = *b as f64;
             let mixed = dr.mul_add(lr, dg.mul_add(lg, db * lb));
-            let mult = if mixed == 0.0 { mixed } else { mixed.powf(exp) };
+            let mult = if mixed == 0.0 { mixed } else { libm::pow(mixed, exp) };
             *r = (dr * mult) as f32;
             *g = (dg * mult) as f32;
             *b = (db * mult) as f32;
@@ -523,7 +523,7 @@ mod test {
                 (3.0 * a).sqrt()
             } else {
                 // TODO(tirr-c): maybe use mul_add?
-                HLG_A * (12.0 * a - HLG_B).ln() + HLG_C
+                HLG_A * libm::log(12.0 * a - HLG_B) + HLG_C
             };
             *s = (y as f32).copysign(*s).clamp(-0.074, 1.1);
         }
@@ -535,7 +535,7 @@ mod test {
             let y = if a <= 0.5 {
                 a * a / 3.0
             } else {
-                (((a - HLG_C) / HLG_A).exp() + HLG_B) / 12.0
+                (libm::exp((a - HLG_C) / HLG_A) + HLG_B) / 12.0
             };
             *s = (y as f32).copysign(*s);
         }
@@ -581,7 +581,7 @@ mod test {
             *x = if a <= 0.0031308 {
                 a * 12.92
             } else {
-                a.powf(1.0 / 2.4).mul_add(1.055, -0.055)
+                libm::powf(a, 1.0 / 2.4).mul_add(1.055, -0.055)
             }
             .copysign(*x);
         }
@@ -594,7 +594,7 @@ mod test {
             *x = if a <= 0.018 {
                 a * 4.5
             } else {
-                a.powf(0.45).mul_add(1.099, -0.099)
+                libm::powf(a, 0.45).mul_add(1.099, -0.099)
             }
             .copysign(*x);
         }

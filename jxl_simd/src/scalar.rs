@@ -202,12 +202,13 @@ impl F32SimdVec for f32 {
 
     #[inline(always)]
     fn round_store_u8(self, dest: &mut [u8]) {
-        dest[0] = self.round() as u8;
+        // Ties to even, like every vector instruction set (the standard `round` goes away from zero: 127.5 gave 128 here and 128 there).
+        dest[0] = self.round_ties_even() as u8;
     }
 
     #[inline(always)]
     fn round_store_u16(self, dest: &mut [u16]) {
-        dest[0] = self.round() as u16;
+        dest[0] = self.round_ties_even() as u16;
     }
 
     #[inline(always)]

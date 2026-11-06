@@ -87,10 +87,10 @@ macro_rules! fn_sse42 {
     };
 }
 
-/// Prepared 8-entry BF16 lookup table for SSE4.2.
+/// Prepared 8-entry lookup table for SSE4.2: the entries as they are, four per register (low half, high half). (ReckTEK fork:
+/// upstream cut the entries to 16 bits here, which gave other pixels than the scalar and AVX2 sets.)
 #[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct Bf16Table8Sse42(__m128i);
+pub struct Bf16Table8Sse42(__m128i, __m128i);
 
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
@@ -490,9 +490,7 @@ impl F32SimdVec for F32VecSse42 {
     fn prepare_table_bf16_8(_d: Sse42Descriptor, table: &[f32; 8]) -> Bf16Table8Sse42 {
         #[target_feature(enable = "sse4.2")]
         #[inline]
-        fn prepare_impl(table: &[f32; 8]) -> __m128i {
-            // Convert f32 table to BF16 packed in 128 bits (16 bytes for 8 entries)
-            // BF16 is the high 16 bits of f32
+        fn prepare_impl(table: &[f32; 8]) -> (__m128i, __m128i) {
             // SAFETY: table has exactly 8 elements and sse4.2 is available from target_feature
             let (table_lo, table_hi) = unsafe {
                 (
@@ -500,21 +498,11 @@ impl F32SimdVec for F32VecSse42 {
                     _mm_loadu_ps(table.as_ptr().add(4)),
                 )
             };
-            let table_lo_i32 = _mm_castps_si128(table_lo);
-            let table_hi_i32 = _mm_castps_si128(table_hi);
-
-            // Extract high 16 bits (bf16) from each f32 using shuffle
-            // f32 bytes: [b0, b1, b2, b3] -> bf16 bytes: [b2, b3]
-            let bf16_extract =
-                _mm_setr_epi8(2, 3, 6, 7, 10, 11, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1);
-            let bf16_lo = _mm_shuffle_epi8(table_lo_i32, bf16_extract);
-            let bf16_hi = _mm_shuffle_epi8(table_hi_i32, bf16_extract);
-            // Combine: bf16_lo has bytes 0-7, bf16_hi has bytes 0-7
-            // Result: [bf16_0..bf16_3, bf16_4..bf16_7]
-            _mm_unpacklo_epi64(bf16_lo, bf16_hi)
+            (_mm_castps_si128(table_lo), _mm_castps_si128(table_hi))
         }
         // SAFETY: sse4.2 is available from the safety invariant on the descriptor
-        Bf16Table8Sse42(unsafe { prepare_impl(table) })
+        let (lo, hi) = unsafe { prepare_impl(table) };
+        Bf16Table8Sse42(lo, hi)
     }
 
     #[inline(always)]
@@ -525,29 +513,21 @@ impl F32SimdVec for F32VecSse42 {
     ) -> Self {
         #[target_feature(enable = "sse4.2")]
         #[inline]
-        fn lookup_impl(bf16_table: __m128i, indices: __m128i) -> __m128 {
-            // Build shuffle mask efficiently using arithmetic on 32-bit indices.
-            // For each index i (0-7), we need to select bytes [2*i, 2*i+1] from bf16_table
-            // and place them in the high 16 bits of each 32-bit f32 lane (bytes 2,3),
-            // with bytes 0,1 set to zero (using 0x80 which gives 0 in pshufb).
-            //
-            // Output byte pattern per lane (little-endian): [0x80, 0x80, 2*i, 2*i+1]
-            // As a 32-bit value: 0x80 | (0x80 << 8) | (2*i << 16) | ((2*i+1) << 24)
-            //                  = 0x8080 | (i << 17) | (i << 25) | (1 << 24)
-            //                  = (i << 17) | (i << 25) | 0x01008080
-            let shl17 = _mm_slli_epi32::<17>(indices);
-            let shl25 = _mm_slli_epi32::<25>(indices);
-            let base = _mm_set1_epi32(0x01008080u32 as i32);
-            let shuffle_mask = _mm_or_si128(_mm_or_si128(shl17, shl25), base);
-
-            // Shuffle the bf16 table to get the values
-            let result = _mm_shuffle_epi8(bf16_table, shuffle_mask);
-
-            // Result has bf16 in high 16 bits of each 32-bit lane = valid f32
-            _mm_castsi128_ps(result)
+        fn lookup_impl(lo: __m128i, hi: __m128i, indices: __m128i) -> __m128 {
+            // The four bytes of entry (i & 3) of a register, picked by pshufb: bytes 4 * (i & 3) + 0..3.
+            let within = _mm_and_si128(indices, _mm_set1_epi32(3));
+            let bytes = _mm_add_epi32(
+                _mm_mullo_epi32(within, _mm_set1_epi32(0x0404_0404)),
+                _mm_set1_epi32(0x0302_0100),
+            );
+            let from_lo = _mm_shuffle_epi8(lo, bytes);
+            let from_hi = _mm_shuffle_epi8(hi, bytes);
+            // Entries 4 to 7 come from the high register.
+            let upper = _mm_cmpgt_epi32(indices, _mm_set1_epi32(3));
+            _mm_castsi128_ps(_mm_blendv_epi8(from_lo, from_hi, upper))
         }
         // SAFETY: sse4.2 is available from the safety invariant on the descriptor
-        F32VecSse42(unsafe { lookup_impl(table.0, indices.0) }, d)
+        F32VecSse42(unsafe { lookup_impl(table.0, table.1, indices.0) }, d)
     }
 
     #[inline(always)]

@@ -17,11 +17,10 @@ use crate::{U32SimdVec, U64SimdVec, impl_i16_array_interface};
 #[derive(Clone, Copy, Debug)]
 pub struct Simd128Descriptor(());
 
-/// Prepared 8-entry BF16 lookup table for WASM SIMD128.
-/// Contains 8 BF16 values packed into 16 bytes (v128).
+/// Prepared 8-entry lookup table for WASM SIMD128: the entries as they are, four per register (low half, high half).
+/// (ReckTEK fork: upstream cut the entries to 16 bits here, which gave other pixels than the scalar and AVX2 sets.)
 #[derive(Clone, Copy, Debug)]
-#[repr(transparent)]
-pub struct Bf16Table8Simd128(v128);
+pub struct Bf16Table8Simd128(v128, v128);
 
 impl SimdDescriptor for Simd128Descriptor {
     type F32Vec = F32VecSimd128;
@@ -310,26 +309,13 @@ impl F32SimdVec for F32VecSimd128 {
 
     #[inline(always)]
     fn mul_add(self, mul: F32VecSimd128, add: F32VecSimd128) -> F32VecSimd128 {
-        #[cfg(target_feature = "relaxed-simd")]
-        {
-            F32VecSimd128(f32x4_relaxed_madd(self.0, mul.0, add.0), self.1)
-        }
-        #[cfg(not(target_feature = "relaxed-simd"))]
-        {
-            F32VecSimd128(f32x4_add(f32x4_mul(self.0, mul.0), add.0), self.1)
-        }
+        // Never the relaxed fused form: its result may differ between engines (ReckTEK: same bytes everywhere).
+        F32VecSimd128(f32x4_add(f32x4_mul(self.0, mul.0), add.0), self.1)
     }
 
     #[inline(always)]
     fn neg_mul_add(self, mul: F32VecSimd128, add: F32VecSimd128) -> F32VecSimd128 {
-        #[cfg(target_feature = "relaxed-simd")]
-        {
-            F32VecSimd128(f32x4_relaxed_nmadd(self.0, mul.0, add.0), self.1)
-        }
-        #[cfg(not(target_feature = "relaxed-simd"))]
-        {
-            F32VecSimd128(f32x4_sub(add.0, f32x4_mul(self.0, mul.0)), self.1)
-        }
+        F32VecSimd128(f32x4_sub(add.0, f32x4_mul(self.0, mul.0)), self.1)
     }
 
     #[inline(always)]
@@ -492,8 +478,6 @@ impl F32SimdVec for F32VecSimd128 {
 
     #[inline(always)]
     fn prepare_table_bf16_8(_d: Simd128Descriptor, table: &[f32; 8]) -> Bf16Table8Simd128 {
-        // Convert f32 table to BF16 packed in 128 bits (16 bytes for 8 entries)
-        // BF16 is the high 16 bits of f32
         // SAFETY: `table` has 8 elements, so both loads are in bounds.
         let (table_lo, table_hi) = unsafe {
             (
@@ -501,13 +485,7 @@ impl F32SimdVec for F32VecSimd128 {
                 v128_load(table.as_ptr().add(4).cast()),
             )
         };
-
-        // Shift right by 16 to get BF16 values, then narrow to 16-bit
-        let lo_shifted = u32x4_shr(table_lo, 16);
-        let hi_shifted = u32x4_shr(table_hi, 16);
-
-        // Narrow u32 -> u16, packing both halves
-        Bf16Table8Simd128(u16x8_narrow_i32x4(lo_shifted, hi_shifted))
+        Bf16Table8Simd128(table_lo, table_hi)
     }
 
     #[inline(always)]
@@ -516,21 +494,14 @@ impl F32SimdVec for F32VecSimd128 {
         table: Bf16Table8Simd128,
         indices: I32VecSimd128,
     ) -> Self {
-        // Build shuffle mask efficiently using arithmetic on 32-bit indices.
-        // For each index i (0-7), we need to select bytes [2*i, 2*i+1] from bf16_table
-        // and place them in the high 16 bits of each 32-bit f32 lane (bytes 2,3),
-        // with bytes 0,1 set to zero (using out-of-range index which gives 0 in swizzle).
-        //
-        // Output byte pattern per lane (little-endian): [0x80, 0x80, 2*i, 2*i+1]
-        // As a 32-bit value: 0x80 | (0x80 << 8) | (2*i << 16) | ((2*i+1) << 24)
-        //                  = (i << 17) | (i << 25) | 0x01008080
-        let shl17 = i32x4_shl(indices.0, 17);
-        let shl25 = i32x4_shl(indices.0, 25);
-        let base = u32x4_splat(0x01008080);
-        let shuffle_mask = v128_or(v128_or(shl17, shl25), base);
-
-        // Perform the table lookup (out of range indices give 0)
-        F32VecSimd128(i8x16_swizzle(table.0, shuffle_mask), d)
+        // The four bytes of entry (i & 3) of a register, picked by swizzle: bytes 4 * (i & 3) + 0..3.
+        let within = v128_and(indices.0, i32x4_splat(3));
+        let bytes = i32x4_add(i32x4_mul(within, i32x4_splat(0x0404_0404)), i32x4_splat(0x0302_0100));
+        let from_lo = i8x16_swizzle(table.0, bytes);
+        let from_hi = i8x16_swizzle(table.1, bytes);
+        // Entries 4 to 7 come from the high register.
+        let upper = i32x4_gt(indices.0, i32x4_splat(3));
+        F32VecSimd128(v128_bitselect(from_hi, from_lo, upper), d)
     }
 }
 

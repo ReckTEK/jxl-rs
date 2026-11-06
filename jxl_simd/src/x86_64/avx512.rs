@@ -581,11 +581,11 @@ impl F32SimdVec for F32VecAvx512 {
     }
 
     fn_avx!(this: F32VecAvx512, fn mul_add(mul: F32VecAvx512, add: F32VecAvx512) -> F32VecAvx512 {
-        F32VecAvx512(_mm512_fmadd_ps(this.0, mul.0, add.0), this.1)
+        F32VecAvx512(_mm512_add_ps(_mm512_mul_ps(this.0, mul.0), add.0), this.1)
     });
 
     fn_avx!(this: F32VecAvx512, fn neg_mul_add(mul: F32VecAvx512, add: F32VecAvx512) -> F32VecAvx512 {
-        F32VecAvx512(_mm512_fnmadd_ps(this.0, mul.0, add.0), this.1)
+        F32VecAvx512(_mm512_sub_ps(add.0, _mm512_mul_ps(this.0, mul.0)), this.1)
     });
 
     #[inline(always)]

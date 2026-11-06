@@ -156,7 +156,7 @@ impl XybParams {
         let intensity_scale = 255.0 / intensity_target;
         Self {
             mat: opsin.inverse_matrix,
-            bias_cbrt: opsin.opsin_biases.map(|x| x.cbrt()),
+            bias_cbrt: opsin.opsin_biases.map(libm::cbrtf),
             scaled_bias: opsin.opsin_biases.map(|x| x * intensity_scale),
             intensity_scale,
         }
@@ -425,9 +425,9 @@ mod test {
     fn xyb_for_neutral_linear(linear: f32, intensity_target: f32) -> (f32, f32, f32) {
         let opsin = OpsinInverseMatrix::default(&Empty {});
         let bias = opsin.opsin_biases[0];
-        let bias_cbrt = bias.cbrt();
+        let bias_cbrt = libm::cbrtf(bias);
         let intensity_scale = 255.0 / intensity_target;
-        let y = (linear / intensity_scale - bias).cbrt() + bias_cbrt;
+        let y = libm::cbrtf(linear / intensity_scale - bias) + bias_cbrt;
         (0.0, y, y)
     }
 
