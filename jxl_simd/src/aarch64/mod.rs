@@ -36,17 +36,19 @@ macro_rules! simd_function {
 #[macro_export]
 macro_rules! simd_function_body_neon {
     ($name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty )?; ($($val:expr),* $(,)?)) => {
-        if cfg!(target_feature = "neon") {
-            // SAFETY: we just checked for neon.
-            let d = unsafe { $crate::NeonDescriptor::new_unchecked() };
-            return $name(d, $($val),*);
-        } else if let Some(d) = $crate::NeonDescriptor::new() {
-            #[target_feature(enable = "neon")]
-            fn neon(d: $crate::NeonDescriptor, $($arg: $ty),*) $(-> $ret)? {
-                $name(d, $($val),*)
+        if $crate::level_allowed($crate::Level::Neon) {
+            if cfg!(target_feature = "neon") {
+                // SAFETY: we just checked for neon.
+                let d = unsafe { $crate::NeonDescriptor::new_unchecked() };
+                return $name(d, $($val),*);
+            } else if let Some(d) = $crate::NeonDescriptor::new() {
+                #[target_feature(enable = "neon")]
+                fn neon(d: $crate::NeonDescriptor, $($arg: $ty),*) $(-> $ret)? {
+                    $name(d, $($val),*)
+                }
+                // SAFETY: we just checked for neon.
+                return unsafe { neon(d, $($arg),*) };
             }
-            // SAFETY: we just checked for neon.
-            return unsafe { neon(d, $($arg),*) };
         }
     };
 }

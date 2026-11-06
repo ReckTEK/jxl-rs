@@ -23,6 +23,56 @@ mod wasm32;
 pub mod float16;
 pub mod scalar;
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// An instruction set the run-time choice can use. Each line of a processor family is ordered from the plainest to the widest:
+/// scalar, then SSE4.2, AVX2 and AVX-512 on x86-64; scalar, then NEON on AArch64; scalar, then SIMD128 on WebAssembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Plain code, no vector instructions.
+    Scalar,
+    /// SSE4.2 (x86-64).
+    Sse42,
+    /// AVX2 with FMA and F16C (x86-64).
+    Avx,
+    /// AVX-512 F and BW (x86-64).
+    Avx512,
+    /// NEON (AArch64).
+    Neon,
+    /// SIMD128 (WebAssembly).
+    Simd128,
+}
+
+impl Level {
+    /// How wide the set is within its processor family: 0 for scalar, then 1, 2, 3.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Scalar => 0,
+            Self::Sse42 | Self::Neon | Self::Simd128 => 1,
+            Self::Avx => 2,
+            Self::Avx512 => 3,
+        }
+    }
+}
+
+/// The widest rank the run-time choice may take; the largest value means no limit.
+static WIDEST_RANK: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// Limits the run-time choice of instruction set to `level` and every plainer set of the same processor family (`Some(Level::Scalar)`
+/// takes the plain code everywhere; `None` removes the limit, the default). Process wide, and read on every call of a dispatched
+/// function, so it is for tests and for finding out whether a set is at fault, not for steady use. Every set must give the same
+/// bytes; this is how that is proven on one machine. A set the processor lacks is never taken, whatever the limit.
+pub fn set_simd_level(level: Option<Level>) {
+    WIDEST_RANK.store(level.map_or(u8::MAX, Level::rank), Ordering::Relaxed);
+}
+
+/// Whether the limit set by [`set_simd_level`] allows `level`.
+#[doc(hidden)]
+#[inline]
+pub fn level_allowed(level: Level) -> bool {
+    level.rank() <= WIDEST_RANK.load(Ordering::Relaxed)
+}
+
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 pub use aarch64::neon::NeonDescriptor;
 pub use float16::f16;

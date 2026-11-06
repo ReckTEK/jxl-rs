@@ -32,8 +32,10 @@ macro_rules! simd_function {
 #[macro_export]
 macro_rules! simd_function_body_simd128 {
     ($name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty )?; ($($val:expr),* $(,)?)) => {
-        if let Some(d) = $crate::Simd128Descriptor::new() {
-            return $name(d, $($val),*);
+        if $crate::level_allowed($crate::Level::Simd128) {
+            if let Some(d) = $crate::Simd128Descriptor::new() {
+                return $name(d, $($val),*);
+            }
         }
     };
 }
