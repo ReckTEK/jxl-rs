@@ -53,8 +53,27 @@ pub struct JxlDecoderOptions {
     /// When [`ProfileLevel::Main5`], enforces Level 5 complexity constraints defined by ISO/IEC 18181-1.
     /// When [`ProfileLevel::Main10`], allows Level 10 limits (which requires a container with a Level 10 `jxll` box).
     pub max_profile_level: ProfileLevel,
+    /// The part of the picture the caller reads, in output pixels. When it is set, a frame that can be
+    /// cropped exactly decodes only the groups that the region and the filters around it need; the
+    /// pixels inside the region are the same bytes as in a whole decode, and the rest of the output
+    /// buffer is left as it was. Frames that cannot be cropped exactly are decoded whole. Set it with
+    /// [`JxlDecoder::set_region`](crate::api::JxlDecoder::set_region).
+    pub region: Option<JxlRegion>,
     #[cfg(test)]
     pub test_options: TestOptions,
+}
+
+/// A rectangle of the output picture, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JxlRegion {
+    /// Left edge.
+    pub x: usize,
+    /// Top edge.
+    pub y: usize,
+    /// Width, at least 1.
+    pub width: usize,
+    /// Height, at least 1.
+    pub height: usize,
 }
 
 /// Controls how alpha premultiplication is handled for output color channels.
@@ -104,6 +123,7 @@ impl Default for JxlDecoderOptions {
             scan_frames_only: false,
             request_aux_boxes: Vec::new(),
             max_profile_level: ProfileLevel::Main5,
+            region: None,
             #[cfg(test)]
             test_options: TestOptions::default(),
         }

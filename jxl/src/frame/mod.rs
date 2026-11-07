@@ -339,9 +339,24 @@ pub struct Frame {
     // LF groups that received data or have modified neighbors and need to be previewed.
     lf_preview_dirty_groups: BTreeSet<usize>,
     frame_counters: (usize, usize),
+    // Only some groups are decoded (the frame is read for a region), so the blocks of the LF groups
+    // that were skipped hold nothing.
+    cropped: bool,
 }
 
 impl Frame {
+    /// Whether the picture's groups can be decoded one by one, without the others.
+    pub fn groups_stand_alone(&self) -> bool {
+        self.lf_global
+            .as_ref()
+            .is_some_and(|lf_global| lf_global.modular_global.groups_stand_alone())
+    }
+
+    /// Marks the frame as decoded for a region: LF groups outside it will not be read.
+    pub fn set_cropped(&mut self) {
+        self.cropped = true;
+    }
+
     pub fn toc(&self) -> &Toc {
         &self.toc
     }

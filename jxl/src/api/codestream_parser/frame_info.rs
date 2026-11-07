@@ -12,15 +12,15 @@ use crate::api::codestream_parser::{
 };
 use crate::api::{
     JxlColorProfile, JxlDecoderOptions, JxlOutputBuffer, JxlParallelRunner, JxlPixelFormat,
-    SmallBuffer,
+    JxlRegion, SmallBuffer,
 };
 use crate::bit_reader::BitReader;
 use crate::error::{Error, Result};
 use crate::frame::{DecoderState, Frame, HfMetaSplitter, LfImageSplitter, Section};
-use crate::headers::FileHeader;
 use crate::headers::encodings::UnconditionalCoder;
 use crate::headers::frame_header::{Encoding, FrameHeader, FrameType};
 use crate::headers::toc::{IncrementalTocReader, Toc};
+use crate::headers::{FileHeader, Orientation};
 use crate::image::BufferRecycler;
 use crate::util::NewWithCapacity;
 use crate::util::sync::Arc;
@@ -52,7 +52,84 @@ impl SectionState {
     }
 }
 
+/// The groups of a frame that a region needs: the groups it touches, one ring of groups around
+/// them (the filters read up to `MAX_BORDER` pixels, far less than a group), and the LF groups
+/// that those groups sit in.
+struct Crop {
+    keep_group: Vec<bool>,
+    keep_lf: Vec<bool>,
+}
+
+impl Crop {
+    /// The groups for `region` (in output pixels) of the frame `header`, or `None` when the frame
+    /// has to be decoded whole: it is not a plain picture-sized frame that nothing refers to, it
+    /// has a single group, or the region is empty or outside the picture.
+    fn plan(
+        region: JxlRegion,
+        header: &FrameHeader,
+        file_header: &FileHeader,
+        output_orientation: Orientation,
+    ) -> Option<Self> {
+        let image = (
+            file_header.size.xsize() as usize,
+            file_header.size.ysize() as usize,
+        );
+        if header.frame_type != FrameType::RegularFrame
+            || header.lf_level != 0
+            || header.has_lf_frame()
+            || header.can_be_referenced
+            || header.needs_blending()
+            || header.has_patches()
+            || header.has_splines()
+            || header.size_upsampled() != image
+            || header.num_groups() < 2
+        {
+            return None;
+        }
+        // The region in the frame's own coordinates: undo the orientation.
+        let shown = output_orientation.map_size(image);
+        let x1 = region.x.checked_add(region.width)?;
+        let y1 = region.y.checked_add(region.height)?;
+        if region.width == 0 || region.height == 0 || x1 > shown.0 || y1 > shown.1 {
+            return None;
+        }
+        let inverse = match output_orientation {
+            Orientation::Rotate90Cw => Orientation::Rotate90Ccw,
+            Orientation::Rotate90Ccw => Orientation::Rotate90Cw,
+            other => other,
+        };
+        let a = inverse.display_pixel((region.x, region.y), shown);
+        let b = inverse.display_pixel((x1 - 1, y1 - 1), shown);
+        let (fx0, fx1) = (a.0.min(b.0), a.0.max(b.0));
+        let (fy0, fy1) = (a.1.min(b.1), a.1.max(b.1));
+        // Groups are `group_dim * upsampling` pixels of the picture wide.
+        let side = header.group_dim() * header.upsampling as usize;
+        let (groups_x, groups_y) = header.size_groups();
+        let (lf_x, _) = header.size_lf_groups();
+        let ring = |first: usize, last: usize, count: usize| {
+            (first / side).saturating_sub(1)..=(last / side + 1).min(count - 1)
+        };
+        let mut keep_group = vec![false; groups_x * groups_y];
+        let mut keep_lf = vec![false; header.num_lf_groups()];
+        let lf_side = header.lf_group_dim() / header.group_dim();
+        for gy in ring(fy0, fy1, groups_y) {
+            for gx in ring(fx0, fx1, groups_x) {
+                keep_group[gy * groups_x + gx] = true;
+                keep_lf[(gy / lf_side) * lf_x + gx / lf_side] = true;
+            }
+        }
+        Some(Self {
+            keep_group,
+            keep_lf,
+        })
+    }
+}
+
 pub struct FrameInfo {
+    /// The groups to decode when the frame is read for a region, until that is known to be exact.
+    crop: Option<Crop>,
+    /// Whether the latest frame is being (or was) decoded for its region only.
+    cropped: bool,
     frame_header: Option<FrameHeader>,
     toc_parser: Option<IncrementalTocReader>,
     frame: Option<Box<Frame>>,
@@ -85,6 +162,8 @@ pub struct FrameInfo {
 impl FrameInfo {
     pub fn new() -> Self {
         Self {
+            crop: None,
+            cropped: false,
             frame_header: None,
             toc_parser: None,
             frame: None,
@@ -116,7 +195,13 @@ impl FrameInfo {
         self.keep_slots = keep_slots;
     }
 
+    /// Whether the latest frame was decoded for its region only.
+    pub fn was_cropped(&self) -> bool {
+        self.cropped
+    }
+
     pub fn clear(&mut self) {
+        self.crop = None;
         self.frame_header = None;
         self.toc_parser = None;
         self.section_size = 0;
@@ -222,8 +307,11 @@ impl FrameInfo {
         pixel_format: &JxlPixelFormat,
         output_profile: &JxlColorProfile,
         process_mode: ProcessMode,
+        is_preview: bool,
         level5_limits: bool,
     ) -> Result<()> {
+        self.crop = None;
+        self.cropped = false;
         self.section_size = toc.entries.iter().map(|x| *x as u64).sum();
         self.ready_section_data = 0;
 
@@ -332,6 +420,18 @@ impl FrameInfo {
             self.section_state =
                 SectionState::new(frame.header().num_lf_groups(), frame.header().num_groups());
             frame.prepare_render_pipeline(pixel_format, output_profile)?;
+            if process_mode == ProcessMode::Process
+                && !is_preview
+                && let Some(region) = decode_options.region
+            {
+                let orientation = if decode_options.adjust_orientation {
+                    file_header.image_metadata.orientation
+                } else {
+                    Orientation::Identity
+                };
+                self.crop = Crop::plan(region, frame.header(), file_header, orientation);
+                self.cropped = self.crop.is_some();
+            }
             self.frame = Some(frame);
         } else {
             let num = (cbuf.len() as u64).min(self.section_size) as usize;
@@ -535,6 +635,15 @@ impl FrameInfo {
         if let Some(buf) = self.lf_global_section.take() {
             frame.decode_lf_global(&mut BitReader::new(&buf.data), false)?;
             self.section_state.lf_global_done = true;
+            // Only now is it known whether the picture's transforms let the groups stand alone.
+            if self.crop.is_some() {
+                if frame.groups_stand_alone() {
+                    frame.set_cropped();
+                } else {
+                    self.crop = None;
+                    self.cropped = false;
+                }
+            }
         }
 
         if !self.section_state.lf_global_done {
@@ -548,6 +657,7 @@ impl FrameInfo {
             let decoder_state = &frame.decoder_state;
             let lf_global = frame.lf_global.as_ref().unwrap();
 
+            let crop = self.crop.as_ref();
             parallel_runner.run_ordered(
                 self.lf_sections.len(),
                 None,
@@ -556,6 +666,9 @@ impl FrameInfo {
                     let Section::Lf { group } = &lf_section.section else {
                         unreachable!()
                     };
+                    if crop.is_some_and(|c| !c.keep_lf[*group]) {
+                        return Ok(());
+                    }
                     Frame::decode_lf_group(
                         header,
                         decoder_state,
@@ -574,7 +687,9 @@ impl FrameInfo {
             let Section::Lf { group } = lf_section.section else {
                 unreachable!()
             };
-            frame.post_decode_lf_group(group);
+            if self.crop.as_ref().is_none_or(|c| c.keep_lf[group]) {
+                frame.post_decode_lf_group(group);
+            }
             self.section_state.remaining_lf -= 1;
         }
 
@@ -595,7 +710,13 @@ impl FrameInfo {
         let mut group_readers = vec![];
         let mut processed_groups = vec![];
 
+        let mut skipped_groups = vec![];
+        let crop = self.crop.as_ref();
         let mut check_group = |g: usize| {
+            if crop.is_some_and(|c| !c.keep_group[g]) {
+                skipped_groups.push(g);
+                return;
+            }
             let mut sections = vec![];
             for (pass, grp) in self.hf_sections[g]
                 .iter()
@@ -639,6 +760,10 @@ impl FrameInfo {
             parallel_runner,
         )?;
 
+        // Sections of groups outside the region are dropped unread.
+        for g in skipped_groups {
+            self.hf_sections[g].fill_with(|| None);
+        }
         for g in processed_groups.into_iter() {
             for i in 0..self.section_state.completed_passes[g] {
                 self.hf_sections[g][i as usize] = None;

@@ -404,6 +404,7 @@ impl CodestreamParser {
                         self.pixel_format.as_ref().unwrap(),
                         self.output_color_profile.as_ref().unwrap(),
                         process_mode,
+                        is_preview,
                         level5_limits,
                     )?;
 

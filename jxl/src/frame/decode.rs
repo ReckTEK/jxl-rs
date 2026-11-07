@@ -296,6 +296,7 @@ impl Frame {
             hf_meta,
             decoder_state,
             frame_counters,
+            cropped: false,
             render_pipeline: None,
             reference_frame_data,
             lf_frame_data,
@@ -636,6 +637,7 @@ impl Frame {
                 &self.header,
                 self.lf_global.as_ref().unwrap(),
                 &self.hf_meta,
+                self.cropped,
             )?;
         }
         Ok(())

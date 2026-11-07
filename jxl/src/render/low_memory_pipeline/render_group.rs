@@ -467,18 +467,28 @@ impl LowMemoryRenderPipeline {
                                 }
                             }
                         }
-                        if end_of_row && borderx != 0 {
-                            for (si, ci) in self.stage_input_buffer_index[i].iter() {
-                                for iy in iy_range.clone() {
-                                    let y = mirror(y as isize + iy, shifted_ysize);
-                                    apply_x_padding(
-                                        s.input_type(),
-                                        data.row_buffers[*si][*ci].get_row_mut::<u8>(y),
-                                        shifted_xsize as isize..(shifted_xsize + borderx) as isize,
-                                        // borderx..0 is either data from the neighbouring group or
-                                        // data that was filled in by the iteration above.
-                                        -(borderx as isize)..shifted_xsize as isize,
-                                    );
+                        // Mirror the columns past the right edge of the picture. A strip that ends
+                        // short of the edge but within the border of it (the last group is narrower
+                        // than twice the border) reads past the edge too, so look at where the
+                        // picture ends rather than at where the strip does.
+                        if borderx != 0 {
+                            let picture_end =
+                                (self.shared.input_size.0.shrc(dx) - (x0 >> dx)) as isize;
+                            let reach = (shifted_xsize + out_extra_x + borderx) as isize;
+                            if picture_end < reach {
+                                let pad_to = (picture_end + borderx as isize).min(reach);
+                                for (si, ci) in self.stage_input_buffer_index[i].iter() {
+                                    for iy in iy_range.clone() {
+                                        let y = mirror(y as isize + iy, shifted_ysize);
+                                        apply_x_padding(
+                                            s.input_type(),
+                                            data.row_buffers[*si][*ci].get_row_mut::<u8>(y),
+                                            picture_end..pad_to,
+                                            // borderx..0 is either data from the neighbouring group or
+                                            // data that was filled in by the iteration above.
+                                            -(borderx as isize)..picture_end,
+                                        );
+                                    }
                                 }
                             }
                         }

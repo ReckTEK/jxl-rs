@@ -36,6 +36,8 @@ impl SigmaSource {
         frame_header: &FrameHeader,
         lf_global: &LfGlobalState,
         hf_meta: &Option<HfMetadata>,
+        // LF groups that were not read (a region decode) leave their blocks unset.
+        skip_unset_blocks: bool,
     ) -> Result<Self> {
         let rf = &frame_header.restoration_filter;
         if frame_header.encoding == Encoding::VarDCT {
@@ -57,6 +59,9 @@ impl SigmaSource {
                 for bx in 0..size_blocks.0 {
                     let raw_quant = raw_quant_row[bx];
                     let raw_transform_id = transform_row[bx];
+                    if skip_unset_blocks && raw_transform_id == HfTransformType::INVALID_TRANSFORM {
+                        continue;
+                    }
                     let transform_id = raw_transform_id & 127;
                     let is_first_block = raw_transform_id >= 128;
                     if !is_first_block {

@@ -8,7 +8,7 @@ use super::codestream_parser::{CodestreamParser, FrameStartInfo};
 use super::{
     Event, JxlAuxBox, JxlAuxBoxType, JxlBasicInfo, JxlBitstreamInput, JxlColorProfile,
     JxlDecoderOptions, JxlFrameHeader, JxlOutputBuffer, JxlParallelRunner, JxlParallelRunnerFun,
-    JxlPixelFormat,
+    JxlPixelFormat, JxlRegion,
 };
 use crate::error::{Error, Result};
 
@@ -231,6 +231,18 @@ impl JxlDecoder {
         let checkpoint = self.codestream_parser.start_new_frame(&seek_target);
         self.box_parser.reset_to_checkpoint(checkpoint);
         Ok(checkpoint.file_position)
+    }
+
+    /// Sets the part of the picture the next frames are read for (see [`JxlDecoderOptions::region`]),
+    /// or `None` to decode frames whole. It takes effect at the next frame header.
+    pub fn set_region(&mut self, region: Option<JxlRegion>) {
+        self.options.region = region;
+    }
+
+    /// Whether the latest frame that was started decoded only the groups of the region. When it is
+    /// `false` the frame was decoded whole and holds every pixel.
+    pub fn frame_was_cropped(&self) -> bool {
+        self.codestream_parser.frame_info.was_cropped()
     }
 
     /// Returns the total length of the JPEG XL file, once decoding is finished.

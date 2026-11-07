@@ -316,6 +316,18 @@ impl FullModularImage {
         self.can_do_partial_render
     }
 
+    /// Whether each group can be decoded without the others: no squeeze, no palette that reads
+    /// neighbouring pixels, and no channel on a single row or column of groups.
+    pub fn groups_stand_alone(&self) -> bool {
+        self.can_do_partial_render
+            && !self.global_header.as_ref().is_some_and(|header| {
+                header
+                    .transforms
+                    .iter()
+                    .any(|x| x.id == TransformId::Squeeze)
+            })
+    }
+
     pub fn can_do_early_partial_render(&self) -> bool {
         self.can_do_early_partial_render
     }
