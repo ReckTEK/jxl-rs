@@ -8,9 +8,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{IoSliceMut, Read};
 
-use crate::api::{JxlBitstreamInput, JxlSignature, ProfileLevel, SmallBuffer, check_signature};
+use crate::api::signature::CONTAINER_SIGNATURE;
+use crate::api::{
+    Event, JxlBitstreamInput, JxlBytesNeeded, JxlDecoder, JxlDecoderOptions, JxlSignature,
+    ProfileLevel, SmallBuffer, check_signature,
+};
 use crate::error::{Error, Result};
-#[cfg(feature = "brotli")]
 use crate::util::NewWithCapacity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +304,35 @@ impl BoxParser {
         }
     }
 
+    pub(super) fn input_bytes_needed(
+        &self,
+        codestream_bytes: usize,
+        is_lower_bound: bool,
+    ) -> JxlBytesNeeded {
+        if codestream_bytes == 0 && !is_lower_bound {
+            return JxlBytesNeeded::Exact(0);
+        }
+        if !self.ooo_jxlp_buffer.is_empty() {
+            return JxlBytesNeeded::Unknown;
+        }
+        let needed = codestream_bytes
+            .max(usize::from(is_lower_bound))
+            .saturating_sub(self.local_buffer.len());
+        if self.latest_codestream_box == CodestreamBoxType::Jxlc
+            && matches!(self.state, ParseState::Codestream(_))
+        {
+            if is_lower_bound {
+                JxlBytesNeeded::LowerBound(needed.max(1))
+            } else {
+                JxlBytesNeeded::Exact(needed)
+            }
+        } else if needed > 0 {
+            JxlBytesNeeded::LowerBound(needed)
+        } else {
+            JxlBytesNeeded::Unknown
+        }
+    }
+
     fn add_checkpoint(&mut self) {
         if !self.allow_checkpoint {
             return;
@@ -452,8 +484,11 @@ impl BoxParser {
 
     fn advance_to_codestream(&mut self, input: &mut dyn JxlBitstreamInput) -> Result<()> {
         loop {
+            if self.injected_jxlp().is_some() {
+                return Ok(());
+            }
             match self.state {
-                ParseState::Codestream(Some(0)) => self.state = ParseState::BoxNeeded(8),
+                ParseState::Codestream(Some(0)) => self.mark_codestream_read(0),
                 ParseState::Complete | ParseState::Codestream(_) => return Ok(()),
                 ParseState::SignatureNeeded => {
                     let codestream_signature_len = JxlSignature::Codestream.signature_len();
@@ -490,15 +525,7 @@ impl BoxParser {
                     }
                     self.state = ParseState::Skip(count.map(|x| x - n));
                 }
-                ParseState::Aux(None) => {
-                    let local_buffer_len = self.local_buffer.len();
-                    let buf = self.aux.box_buffer.as_mut().unwrap();
-                    if local_buffer_len > 0 {
-                        buf.data.extend_from_slice(&self.local_buffer);
-                        self.local_buffer.consume(local_buffer_len);
-                    }
-                    return Ok(());
-                }
+                ParseState::Aux(None) => unreachable!(),
                 ParseState::Aux(Some(count)) => {
                     if count == 0 {
                         let buf = self.aux.box_buffer.take().unwrap();
@@ -703,6 +730,13 @@ impl BoxParser {
             return Err(Error::InvalidBox);
         };
 
+        if content_len.is_none()
+            && !matches!(&ty, b"jxlc" | b"jxlp")
+            && !self.latest_codestream_box.is_last()
+        {
+            return Err(Error::InvalidBox);
+        }
+
         match &ty {
             b"ftyp" => {
                 if self.version.is_some() {
@@ -832,11 +866,11 @@ impl<'a> CodestreamInput<'a> {
     // The methods below have the same semantics as the methods in JxlBitstreamInput.
 
     pub(super) fn available_bytes(&mut self) -> Result<usize> {
+        self.box_parser.advance_to_codestream(self.input)?;
         if let Some(b) = self.box_parser.injected_jxlp() {
             return Ok(b.data.len() - b.consumed);
         }
 
-        self.box_parser.advance_to_codestream(self.input)?;
         let ParseState::Codestream(r) = self.box_parser.state else {
             return Ok(0);
         };
@@ -846,6 +880,7 @@ impl<'a> CodestreamInput<'a> {
     }
 
     pub(super) fn read(&mut self, buf: &mut [IoSliceMut]) -> Result<usize> {
+        self.box_parser.advance_to_codestream(self.input)?;
         if let Some(b) = self.box_parser.injected_jxlp() {
             let mut r = &b.data[b.consumed..];
             let n = r.read_vectored(buf)?;
@@ -854,7 +889,6 @@ impl<'a> CodestreamInput<'a> {
             return Ok(n);
         }
 
-        self.box_parser.advance_to_codestream(self.input)?;
         let ParseState::Codestream(r) = self.box_parser.state else {
             return Ok(0);
         };
@@ -881,6 +915,7 @@ impl<'a> CodestreamInput<'a> {
     }
 
     pub(super) fn skip(&mut self, amount: usize) -> Result<usize> {
+        self.box_parser.advance_to_codestream(self.input)?;
         if let Some(b) = self.box_parser.injected_jxlp() {
             let n = (b.data.len() - b.consumed).min(amount);
             b.consumed += n;
@@ -888,7 +923,6 @@ impl<'a> CodestreamInput<'a> {
             return Ok(n);
         }
 
-        self.box_parser.advance_to_codestream(self.input)?;
         let ParseState::Codestream(r) = self.box_parser.state else {
             return Ok(0);
         };
@@ -899,6 +933,117 @@ impl<'a> CodestreamInput<'a> {
         self.box_parser.mark_codestream_read(n);
         Ok(n)
     }
+}
+
+const FTYP_BOX: [u8; 20] = [
+    0, 0, 0, 20, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0, 0, 0, 0, b'j', b'x', b'l', b' ',
+];
+
+const JXLL_LEVEL10_BOX: [u8; 9] = [0, 0, 0, 9, b'j', b'x', b'l', b'l', 10];
+
+const SMALL_BOX_HEADER_SIZE: u64 = 8;
+const LARGE_BOX_HEADER_SIZE: u64 = 16;
+const LARGE_BOX_CONTENT_SIZE_THRESHOLD: u64 = 0x1_0000_0000 - SMALL_BOX_HEADER_SIZE;
+
+fn append_box_header(box_type: &[u8; 4], content_size: usize, output: &mut Vec<u8>) {
+    let size = content_size as u64;
+    if size >= LARGE_BOX_CONTENT_SIZE_THRESHOLD {
+        let box_size = size + LARGE_BOX_HEADER_SIZE;
+        output.extend_from_slice(&1u32.to_be_bytes());
+        output.extend_from_slice(box_type);
+        output.extend_from_slice(&box_size.to_be_bytes());
+    } else {
+        let box_size = (size + SMALL_BOX_HEADER_SIZE) as u32;
+        output.extend_from_slice(&box_size.to_be_bytes());
+        output.extend_from_slice(box_type);
+    }
+}
+
+fn needs_level10(codestream: &[u8], scan_frames_only: bool) -> bool {
+    let options = JxlDecoderOptions {
+        skip_preview: false,
+        scan_frames_only,
+        ..Default::default()
+    };
+
+    let mut decoder = JxlDecoder::new(options);
+    let mut input = codestream;
+
+    loop {
+        match decoder.process(&mut input, None, None) {
+            Ok(Event::BasicInfo | Event::FrameHeader | Event::FrameComplete { .. }) => {}
+            Ok(Event::Complete | Event::NeedMoreInput { .. }) => return false,
+            Err(Error::LevelLimitExceeded {
+                level: ProfileLevel::Main5,
+                ..
+            }) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn pack_codestream(input_bytes: &[u8], level10_mode: u8) -> Result<Vec<u8>> {
+    if check_signature(input_bytes) != JxlSignature::Codestream {
+        return Err(Error::InvalidSignature);
+    }
+
+    let use_level10 = match level10_mode {
+        0 => false,
+        1 => true,
+        2 => needs_level10(input_bytes, true),
+        _ => needs_level10(input_bytes, false),
+    };
+    let jxll_len = if use_level10 {
+        JXLL_LEVEL10_BOX.len()
+    } else {
+        0
+    };
+
+    // 12 bytes for "JXL ", 20 bytes for "ftyp", optional 9 bytes for "jxll",
+    // and up to 16 bytes for the "jxlc" header.
+    let mut container = Vec::new_with_capacity(
+        CONTAINER_SIGNATURE.len()
+            + FTYP_BOX.len()
+            + jxll_len
+            + LARGE_BOX_HEADER_SIZE as usize
+            + input_bytes.len(),
+    )?;
+    container.extend_from_slice(&CONTAINER_SIGNATURE);
+    container.extend_from_slice(&FTYP_BOX);
+    if use_level10 {
+        container.extend_from_slice(&JXLL_LEVEL10_BOX);
+    }
+    append_box_header(b"jxlc", input_bytes.len(), &mut container);
+    container.extend_from_slice(input_bytes);
+
+    Ok(container)
+}
+
+#[doc(hidden)]
+pub fn extract_codestream(mut input_bytes: &[u8]) -> Result<(Vec<u8>, Option<ProfileLevel>)> {
+    if check_signature(input_bytes) != JxlSignature::Container {
+        return Err(Error::InvalidBox);
+    }
+
+    let mut parser = BoxParser::with_aux_boxes(None);
+    parser.close_input();
+
+    let mut codestream = Vec::new();
+    {
+        let mut stream = CodestreamInput::new(&mut parser, &mut input_bytes);
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = stream.read(&mut [IoSliceMut::new(&mut buf)])?;
+            if n == 0 {
+                break;
+            }
+            codestream.try_reserve(n)?;
+            codestream.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    Ok((codestream, parser.container_level()))
 }
 
 #[cfg(test)]

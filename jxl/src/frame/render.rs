@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use crate::api::{
     AlphaMode, JxlColorProfile, JxlColorType, JxlDataFormat, JxlOutputBuffer, JxlParallelRunner,
-    JxlPixelFormat,
+    JxlPixelFormat, JxlProgressiveStatus,
 };
 use crate::bit_reader::BitReader;
 use crate::color::tf::TransferFunction;
@@ -23,15 +23,15 @@ use crate::frame::{DataStatus, DecoderState, Frame};
 use crate::headers::Orientation;
 use crate::headers::color_encoding::ColorSpace;
 use crate::headers::extra_channels::ExtraChannel;
-use crate::headers::frame_header::{Encoding, FrameHeader, FrameType};
-use crate::image::{DataTypeTag, Image, OwnedRawImage, Rect};
+use crate::headers::frame_header::{BlendingMode, Encoding, FrameHeader, FrameType};
+use crate::image::{DataTypeTag, Image, ImageDataType, OwnedRawImage, Rect, box_average};
 #[cfg(test)]
 use crate::render::SimpleRenderPipeline;
 use crate::render::buffer_splitter::BufferSplitter;
 use crate::render::stages::*;
 use crate::render::{LowMemoryRenderPipeline, RenderPipeline, RenderPipelineBuilder};
-use crate::util::SmallVec;
-use crate::util::sync::{Arc, RwLock};
+use crate::util::sync::Arc;
+use crate::util::{SharedSnapshot, ShiftRightCeil, SmallVec};
 
 #[cfg(test)]
 macro_rules! pipeline_mut {
@@ -69,6 +69,7 @@ macro_rules! pipeline_mut {
 macro_rules! pipeline {
     ($frame: expr, $pipeline: ident, $op: expr) => {
         if $frame.use_simple_pipeline {
+            use crate::render::SimpleRenderPipeline;
             let $pipeline = $frame
                 .render_pipeline
                 .as_ref()
@@ -97,9 +98,140 @@ macro_rules! pipeline {
     }};
 }
 
-pub(super) use pipeline;
-
 impl Frame {
+    pub(super) fn expected_input_shift(&self, channel: usize) -> (usize, usize) {
+        let (x, y) = pipeline!(self, p, p.input_downsample(channel));
+        (x as usize, y as usize)
+    }
+
+    pub(super) fn set_render_input<T: ImageDataType>(
+        &self,
+        channel: usize,
+        group: usize,
+        complete: bool,
+        decoded_shift: (usize, usize),
+        mut image: Image<T>,
+        buffer_splitter: &BufferSplitter,
+    ) -> Result<()> {
+        if !pipeline!(self, p, p.used_channel_mask()[channel]) {
+            self.buffer_recycler.recycle_buffer(image);
+            return Ok(());
+        }
+
+        // Input producer may return partially downsampled buffers by itself (e.g. unsqueeze skip
+        // and LF image-only decoding), and its shift level is unknown during pipeline building.
+        // If initial inputs don't match expected shift level, they are downsampled before being
+        // fed into the pipeline, in order to handle this dynamicity.
+        let expected_shift = self.expected_input_shift(channel);
+        let additional_shift = match (
+            expected_shift.0.checked_sub(decoded_shift.0),
+            expected_shift.1.checked_sub(decoded_shift.1),
+        ) {
+            (Some(x), Some(y)) if x == y => x,
+            _ => panic!(
+                "Cannot downsample decoded input shift {decoded_shift:?} \
+                to expected shift {expected_shift:?}"
+            ),
+        };
+
+        if additional_shift != 0 {
+            let size = self.header.size_upsampled();
+            let group_shift = self.header.log_group_dim() + self.header.upsampling.ilog2() as usize;
+            let group_dim = 1 << group_shift;
+            let mut destination = self.buffer_recycler.get_buffer::<T>((
+                group_dim
+                    .min(size.0)
+                    .shrc(expected_shift.0)
+                    .next_multiple_of(16),
+                group_dim
+                    .min(size.1)
+                    .shrc(expected_shift.1)
+                    .next_multiple_of(16),
+            ))?;
+
+            let gx = group % self.header.size_groups().0;
+            let gy = group / self.header.size_groups().0;
+            // Padding at the frame edge must not contribute to the average.
+            let valid_size = (
+                (size.0 - (gx << group_shift))
+                    .min(1 << group_shift)
+                    .shrc(decoded_shift.0),
+                (size.1 - (gy << group_shift))
+                    .min(1 << group_shift)
+                    .shrc(decoded_shift.1),
+            );
+            // NOTE(tirr-c): Box averaging integer Modular buffers may cause noticeable loss of
+            // precision on low bitdepth channels, but I don't think we really care.
+            let source = image
+                .get_rect(Rect {
+                    origin: (0, 0),
+                    size: valid_size,
+                })
+                .into_raw();
+            let output_size = (
+                valid_size.0.shrc(additional_shift),
+                valid_size.1.shrc(additional_shift),
+            );
+            let mut output = destination
+                .get_rect_mut(Rect {
+                    origin: (0, 0),
+                    size: output_size,
+                })
+                .into_raw();
+            for y in 0..output_size.1 {
+                let rows: SmallVec<_, 8> = ((y << additional_shift)
+                    ..((y + 1) << additional_shift).min(valid_size.1))
+                    .map(|y| source.row(y))
+                    .collect();
+                box_average(
+                    T::DATA_TYPE_ID,
+                    &rows,
+                    additional_shift,
+                    None,
+                    false,
+                    output.row(y),
+                );
+            }
+            self.buffer_recycler.recycle_buffer(image);
+            image = destination;
+        }
+
+        pipeline!(
+            self,
+            p,
+            p.set_buffer_for_group(channel, group, complete, image, buffer_splitter)
+        )
+    }
+
+    pub(super) fn set_modular_render_input(
+        &self,
+        channel: usize,
+        group: usize,
+        complete: bool,
+        decoded_shift: (usize, usize),
+        image: OwnedRawImage,
+        buffer_splitter: &BufferSplitter,
+    ) -> Result<()> {
+        match self.lf_global.as_ref().unwrap().modular_global.storage() {
+            ModularStorage::I16 => self.set_render_input(
+                channel,
+                group,
+                complete,
+                decoded_shift,
+                Image::<i16>::from_raw(image),
+                buffer_splitter,
+            ),
+            ModularStorage::I32 => self.set_render_input(
+                channel,
+                group,
+                complete,
+                decoded_shift,
+                Image::<i32>::from_raw(image),
+                buffer_splitter,
+            ),
+        }
+    }
+
     /// Returns `true` if any pixels were written to the output buffers during
     /// this call, `false` if the call was a no-op for the buffers (e.g. no new
     /// HF groups, no flush work, or the render pipeline was not yet ready).
@@ -187,7 +319,6 @@ impl Frame {
         let should_render_non_final = self.allow_rendering_before_last_pass() && do_flush;
 
         let modular_global = &mut self.lf_global.as_mut().unwrap().modular_global;
-
         modular_global.set_pipeline_used_channels(pipeline_mut!(self, p, p.used_channel_mask()));
 
         // STEP 1: figure out what modular buffers will be finalized during this decode, and mark them
@@ -210,6 +341,23 @@ impl Frame {
             }
             for (pass, _) in passes.iter() {
                 modular_global.mark_final(2 + *pass, *group);
+                if !do_flush {
+                    self.group_status.remaining_groups_per_pass[*pass] -= 1;
+                    if self.group_status.remaining_groups_per_pass[*pass] == 0 {
+                        if self.header.is_visible() {
+                            if let Some(s) = self.header.passes.pass_status(*pass) {
+                                self.group_status.progressive_status =
+                                    self.group_status.progressive_status.max(Some(s));
+                            }
+                        } else if self.header.frame_type == FrameType::LFFrame
+                            && self.header.lf_level == 1
+                            && *pass + 1 == self.header.passes.num_passes as usize
+                        {
+                            self.group_status.progressive_status =
+                                Some(JxlProgressiveStatus::Pass8x);
+                        }
+                    }
+                }
             }
         }
 
@@ -287,20 +435,16 @@ impl Frame {
             }
         }
 
-        let largest_group_area = self.header.group_dim().min(self.header.size().0)
-            * self.header.group_dim().min(self.header.size().1);
+        let largest_group_area = (self.header.group_dim().min(self.header.size().0) as u64
+            * self.header.group_dim().min(self.header.size().1) as u64)
+            .max(1);
 
-        const THREAD_COUNT_DENOMINATOR: usize = 16;
-
-        let mut groups_of_work = 0;
+        let mut weighted_work_area: u64 = 0;
 
         if self.header.encoding == Encoding::VarDCT {
             for (group, _) in groups.iter() {
                 let sz = self.header.group_rect(*group).size;
-                let area = sz.0 * sz.1;
-                if area >= largest_group_area {
-                    groups_of_work += THREAD_COUNT_DENOMINATOR;
-                }
+                weighted_work_area += 2 * (sz.0 as u64 * sz.1 as u64);
                 if self.group_status.channel_status[*group][0] == DataStatus::Final {
                     pipeline_mut!(self, p, p.mark_group_to_rerender(*group));
                 }
@@ -311,12 +455,7 @@ impl Frame {
         // all the decoding/rendering steps that we want to run.
         modular_global.prepare_render(&self.header, |g, c, is_final| {
             let sz = self.header.group_rect(g).size;
-            let area = sz.0 * sz.1;
-            if area >= largest_group_area {
-                groups_of_work += THREAD_COUNT_DENOMINATOR / 2;
-            } else if area * 2 >= largest_group_area {
-                groups_of_work += THREAD_COUNT_DENOMINATOR / 4;
-            }
+            weighted_work_area += sz.0 as u64 * sz.1 as u64;
             self.group_status.update_status(
                 g,
                 c,
@@ -345,10 +484,7 @@ impl Frame {
 
         for g in extra_groups_to_vardct_render.iter() {
             let sz = self.header.group_rect(*g).size;
-            let area = sz.0 * sz.1;
-            if area >= largest_group_area {
-                groups_of_work += THREAD_COUNT_DENOMINATOR / 2;
-            }
+            weighted_work_area += sz.0 as u64 * sz.1 as u64;
         }
 
         const TRANSFORM_STEPS_PER_TASK: usize = 3;
@@ -392,32 +528,21 @@ impl Frame {
 
         // STEP 4: actually run the steps.
 
-        let storage = self.lf_global.as_ref().unwrap().modular_global.storage();
-
-        let pass_to_pipeline = |chan, group, complete, raw_image: OwnedRawImage| {
-            match storage {
-                ModularStorage::I16 => {
-                    let image = Image::<i16>::from_raw(raw_image);
-                    pipeline!(
-                        self,
-                        p,
-                        p.set_buffer_for_group(chan, group, complete, image, &buffer_splitter)?
-                    );
-                }
-                ModularStorage::I32 => {
-                    let image = Image::<i32>::from_raw(raw_image);
-                    pipeline!(
-                        self,
-                        p,
-                        p.set_buffer_for_group(chan, group, complete, image, &buffer_splitter)?
-                    );
-                }
-            }
-            Ok(())
+        let pass_to_pipeline = |chan, group, complete, decoded_shift, raw_image| {
+            self.set_modular_render_input(
+                chan,
+                group,
+                complete,
+                decoded_shift,
+                raw_image,
+                &buffer_splitter,
+            )
         };
 
-        // Avoid significantly more than one thread per largest-group worth of work.
-        let max_threads = groups_of_work.div_ceil(THREAD_COUNT_DENOMINATOR).max(1);
+        // Avoid more than one thread per largest-group worth of work.
+        let max_threads = usize::try_from(weighted_work_area / (2 * largest_group_area))
+            .unwrap_or(usize::MAX)
+            .max(1);
 
         parallel_runner.run_ordered(render_steps.len(), Some(max_threads), &|i| {
             match &render_steps[i] {
@@ -517,18 +642,58 @@ impl Frame {
     pub fn build_render_pipeline<T: RenderPipeline>(
         decoder_state: &DecoderState,
         frame_header: &FrameHeader,
-        patches: Arc<RwLock<PatchesDictionary>>,
-        splines: Arc<RwLock<Splines>>,
-        noise: Arc<RwLock<Noise>>,
-        lf_quant: Arc<RwLock<LfQuantFactors>>,
-        color_correlation_params: Arc<RwLock<ColorCorrelationParams>>,
-        epf_sigma: Arc<RwLock<SigmaSource>>,
+        patches: Arc<SharedSnapshot<PatchesDictionary>>,
+        splines: Arc<SharedSnapshot<Splines>>,
+        noise: Arc<SharedSnapshot<Noise>>,
+        lf_quant: Arc<SharedSnapshot<LfQuantFactors>>,
+        color_correlation_params: Arc<SharedSnapshot<ColorCorrelationParams>>,
+        epf_sigma: Arc<SharedSnapshot<SigmaSource>>,
         pixel_format: &JxlPixelFormat,
         output_profile: &JxlColorProfile,
         buffer_recycler: Arc<crate::image::BufferRecycler>,
     ) -> Result<Box<T>> {
+        let upsampling_shift = frame_header.upsampling.ilog2();
+        let needs_full_resolution_save = frame_header.needs_full_resolution_save();
+        let needs_full_resolution_blending =
+            frame_header.needs_full_resolution_blending(decoder_state.extra_channel_info());
+
+        // Holds how many downsampling levels are applied when the frame features are rendered.
+        let feature_rendering_shift = frame_header.feature_rendering_shift(
+            upsampling_shift,
+            decoder_state.output_downsampling_shift,
+            decoder_state.extra_channel_info(),
+        );
+        let can_render_features = feature_rendering_shift == upsampling_shift;
+
+        // Skip output downsampling if the frame is saved before blending, and it is not visible.
+        let output_shift = if needs_full_resolution_save && !frame_header.is_visible() {
+            0
+        } else {
+            decoder_state.output_downsampling_shift
+        };
+        let intermediate_shift = if needs_full_resolution_save || needs_full_resolution_blending {
+            0
+        } else {
+            output_shift
+        };
+        // Noise is rendered after upsampling.
+        let can_render_noise = intermediate_shift == 0;
+
+        // Match color channel shift if `late_ec_upsample`, otherwise jump to `intermediate_shift`.
+        let late_ec_upsample = frame_header.upsampling > 1
+            && frame_header
+                .ec_upsampling
+                .iter()
+                .all(|x| *x == frame_header.upsampling);
+        let ec_feature_shift = if late_ec_upsample {
+            feature_rendering_shift
+        } else {
+            intermediate_shift
+        };
+
+        let render_noise = frame_header.has_noise() && can_render_noise;
         let num_channels = frame_header.num_extra_channels as usize + 3;
-        let num_temp_channels = if frame_header.has_noise() { 3 } else { 0 };
+        let num_temp_channels = if render_noise { 3 } else { 0 };
         let metadata = &decoder_state.file_header.image_metadata;
         let output_orientation = if decoder_state.adjust_orientation {
             metadata.orientation
@@ -552,21 +717,25 @@ impl Frame {
                 channel_types.push((DataTypeTag::F32, None));
             }
         }
-        for i in 0..frame_header.num_extra_channels as usize {
-            let ec_bit_depth = metadata.extra_channel_info[i].bit_depth();
+        for ec_info in &metadata.extra_channel_info {
+            let ec_bit_depth = ec_info.bit_depth();
             channel_types.push((modular_ty, Some(ec_bit_depth)));
         }
         for _ in 0..num_temp_channels {
             channel_types.push((DataTypeTag::U16, None));
         }
 
+        let mut channel_output_downsamples = vec![output_shift as u8; num_channels];
+        // Noise scratch channels are not downsampled.
+        channel_output_downsamples.extend(std::iter::repeat_n(0, num_temp_channels));
         let mut pipeline = RenderPipelineBuilder::<T>::new(
             &channel_types,
             frame_header.size_upsampled(),
-            frame_header.upsampling.ilog2() as usize,
+            upsampling_shift as usize,
             frame_header.log_group_dim(),
             buffer_recycler,
-        );
+        )
+        .with_channel_output_downsamples(channel_output_downsamples);
 
         if frame_header.encoding == Encoding::Modular
             && decoder_state.file_header.image_metadata.xyb_encoded
@@ -579,6 +748,8 @@ impl Frame {
             }
         }
 
+        // Chroma upsampling is done even when downsampled output is requested.
+        // TODO(tirr-c): Maybe this could also be skipped when downsampling, if `hshift == vshift`.
         for c in 0..3 {
             if frame_header.hshift(c) != 0 {
                 pipeline = pipeline.add_inout_stage(HorizontalChromaUpsample::new(c));
@@ -588,8 +759,36 @@ impl Frame {
             }
         }
 
+        // Float Modular samples cannot be downsampled before converted; insert manual downsampling
+        // stage, but after chroma upsampling for slightly better results (if it happens).
+        for (c, (_, bit_depth)) in channel_types.iter().enumerate() {
+            let Some(bit_depth) = bit_depth else {
+                continue;
+            };
+            if !bit_depth.floating_point_sample() {
+                continue;
+            }
+
+            let src_shift = if c < 3 {
+                upsampling_shift
+            } else {
+                frame_header.ec_upsampling[c - 3].ilog2()
+            };
+            let dst_shift = if c < 3 {
+                feature_rendering_shift
+            } else {
+                ec_feature_shift
+            };
+            let downsampling = dst_shift.saturating_sub(src_shift);
+
+            if downsampling != 0 {
+                pipeline =
+                    pipeline.add_downsample_stage(DownsampleStage::single(downsampling as u8, c));
+            }
+        }
+
         let filters = &frame_header.restoration_filter;
-        if filters.gab {
+        if filters.gab && can_render_features {
             pipeline = pipeline.add_inout_stage(GaborishStage::new(
                 [
                     filters.gab_x_weight1,
@@ -605,7 +804,7 @@ impl Frame {
         }
 
         let rf = &frame_header.restoration_filter;
-        if rf.epf_iters >= 3 {
+        if rf.epf_iters >= 3 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf0Stage::new(
                 rf.epf_pass0_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -613,7 +812,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 1 {
+        if rf.epf_iters >= 1 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf1Stage::new(
                 1.0,
                 rf.epf_border_sad_mul,
@@ -621,7 +820,7 @@ impl Frame {
                 epf_sigma.clone(),
             ))
         }
-        if rf.epf_iters >= 2 {
+        if rf.epf_iters >= 2 && can_render_features {
             pipeline = pipeline.add_inout_stage(Epf2Stage::new(
                 rf.epf_pass2_sigma_scale,
                 rf.epf_border_sad_mul,
@@ -630,27 +829,27 @@ impl Frame {
             ))
         }
 
-        let late_ec_upsample = frame_header.upsampling > 1
-            && frame_header
-                .ec_upsampling
-                .iter()
-                .all(|x| *x == frame_header.upsampling);
-
-        if !late_ec_upsample {
-            let transform_data = &decoder_state.file_header.transform_data;
-            for (ec, ec_up) in frame_header.ec_upsampling.iter().enumerate() {
-                if *ec_up > 1 {
-                    pipeline = match *ec_up {
-                        2 => pipeline.add_inout_stage(Upsample2x::new(transform_data, 3 + ec)),
-                        4 => pipeline.add_inout_stage(Upsample4x::new(transform_data, 3 + ec)),
-                        8 => pipeline.add_inout_stage(Upsample8x::new(transform_data, 3 + ec)),
-                        _ => unreachable!(),
-                    };
-                }
+        let transform_data = &decoder_state.file_header.transform_data;
+        for (ec, ec_up) in frame_header.ec_upsampling.iter().enumerate() {
+            // `upsample` is always 0 if `late_ec_upsample`, because
+            // `ec_feature_shift == feature_rendering_shift >= upsampling_shift == ec_up.ilog2()`.
+            let upsample = ec_up.ilog2().saturating_sub(ec_feature_shift);
+            if upsample > 0 {
+                pipeline = match upsample {
+                    1 => pipeline.add_inout_stage(Upsample2x::new(transform_data, 3 + ec)),
+                    2 => pipeline.add_inout_stage(Upsample4x::new(transform_data, 3 + ec)),
+                    3 => pipeline.add_inout_stage(Upsample8x::new(transform_data, 3 + ec)),
+                    _ => unreachable!(),
+                };
             }
         }
 
         if frame_header.has_patches() {
+            debug_assert!(
+                frame_header.num_extra_channels == 0 || ec_feature_shift == feature_rendering_shift,
+                "`late_ec_upsample` cannot be false if `has_patches`; `FrameHeader::check` must \
+                have checked that upsampling is not mixed"
+            );
             pipeline = pipeline.add_inplace_stage(PatchesStage::new(
                 patches,
                 metadata.extra_channel_info.clone(),
@@ -662,24 +861,25 @@ impl Frame {
             pipeline = pipeline.add_inplace_stage(SplinesStage::new(splines))
         }
 
-        if frame_header.upsampling > 1 {
-            let transform_data = &decoder_state.file_header.transform_data;
-            let nb_channels = if late_ec_upsample {
-                3 + frame_header.ec_upsampling.len()
+        for c in 0..num_channels {
+            let current_shift = if c < 3 {
+                feature_rendering_shift
             } else {
-                3
+                ec_feature_shift
             };
-            for c in 0..nb_channels {
-                pipeline = match frame_header.upsampling {
-                    2 => pipeline.add_inout_stage(Upsample2x::new(transform_data, c)),
-                    4 => pipeline.add_inout_stage(Upsample4x::new(transform_data, c)),
-                    8 => pipeline.add_inout_stage(Upsample8x::new(transform_data, c)),
+            let upsample = current_shift.saturating_sub(intermediate_shift);
+            if upsample > 0 {
+                pipeline = match upsample {
+                    1 => pipeline.add_inout_stage(Upsample2x::new(transform_data, c)),
+                    2 => pipeline.add_inout_stage(Upsample4x::new(transform_data, c)),
+                    3 => pipeline.add_inout_stage(Upsample8x::new(transform_data, c)),
                     _ => unreachable!(),
                 };
             }
         }
+        // Now all channels are in downsampling level of `intermediate_shift`.
 
-        if frame_header.has_noise() {
+        if render_noise {
             pipeline = pipeline
                 .add_inout_stage(ConvolveNoiseStage::new(num_channels))
                 .add_inplace_stage(AddNoiseStage::new(
@@ -712,8 +912,13 @@ impl Frame {
                     JxlColorType::Grayscale,
                     JxlDataFormat::f32(),
                     false,
+                    None,
                 );
             }
+
+            // The frame is invisible and cannot be referenced, so the following stages cannot have
+            // any side effect; stop pipeline build.
+            return pipeline.build();
         }
         if frame_header.can_be_referenced && frame_header.save_before_ct {
             for i in 0..num_channels {
@@ -724,9 +929,28 @@ impl Frame {
                     JxlColorType::Grayscale,
                     JxlDataFormat::f32(),
                     false,
+                    None,
                 );
             }
+
+            // If the frame is invisible, the following stages cannot have any side effect; stop
+            // pipeline build. This prevents panic in `BlendingStage::new` because of downsampling
+            // level mismatch.
+            if !frame_header.is_visible() {
+                return pipeline.build();
+            }
         }
+
+        if intermediate_shift != output_shift {
+            pipeline = Self::add_downsampling_stage(
+                pipeline,
+                decoder_state,
+                frame_header,
+                intermediate_shift,
+                output_shift,
+            );
+        }
+        // Now all channels are in downsampling level of `output_shift`.
 
         let output_color_info = OutputColorInfo::from_header(&decoder_state.file_header)?;
 
@@ -759,13 +983,16 @@ impl Frame {
                 frame_header,
                 &decoder_state.file_header,
                 decoder_state.reference_frames.clone(),
+                output_shift as usize,
             )?);
-            // TODO(veluca): we might not need to add an extend stage if the image size is
-            // compatible with the frame size.
+        }
+        if frame_header.needs_extend(decoder_state.file_header.codestream_image_size()) {
             pipeline = pipeline.add_extend_stage(ExtendToImageDimensionsStage::new(
                 frame_header,
                 &decoder_state.file_header,
                 decoder_state.reference_frames.clone(),
+                output_shift as usize,
+                num_channels,
             )?);
         }
 
@@ -778,8 +1005,13 @@ impl Frame {
                     JxlColorType::Grayscale,
                     JxlDataFormat::f32(),
                     false,
+                    None,
                 );
             }
+        }
+
+        if !frame_header.is_visible() {
+            return pipeline.build();
         }
 
         if decoder_state.render_spotcolors {
@@ -797,118 +1029,157 @@ impl Frame {
             }
         }
 
-        if frame_header.is_visible() {
-            let color_space = decoder_state
-                .file_header
-                .image_metadata
-                .color_encoding
-                .color_space;
-            let num_color_channels = if color_space == ColorSpace::Gray {
-                1
-            } else {
-                3
-            };
-            let alpha_channel_info = decoder_state
+        let color_space = decoder_state
+            .file_header
+            .image_metadata
+            .color_encoding
+            .color_space;
+        let num_color_channels = if color_space == ColorSpace::Gray {
+            1
+        } else {
+            3
+        };
+        let alpha_channel_info = decoder_state
+            .file_header
+            .image_metadata
+            .extra_channel_info
+            .iter()
+            .enumerate()
+            .find(|x| x.1.ec_type == ExtraChannel::Alpha);
+        let alpha_extra_channel = alpha_channel_info.map(|x| x.0 + 3);
+        let alpha_in_color = if pixel_format.color_type.has_alpha() {
+            alpha_extra_channel
+        } else {
+            None
+        };
+        let source_alpha_associated =
+            alpha_channel_info.is_some_and(|(_, info)| info.alpha_associated());
+        if pixel_format.color_type.is_grayscale() && num_color_channels == 3 {
+            return Err(Error::NotGrayscale);
+        }
+        let fill_opaque_alpha = pixel_format.color_type.has_alpha() && alpha_in_color.is_none();
+
+        let should_premultiply = decoder_state.alpha_mode == AlphaMode::Premultiplied
+            && alpha_extra_channel.is_some()
+            && !source_alpha_associated;
+        let should_unpremultiply = decoder_state.alpha_mode == AlphaMode::Unpremultiplied
+            && alpha_extra_channel.is_some()
+            && source_alpha_associated;
+
+        // For CMYK output, interleave the Black extra channel as the
+        // fourth channel. This requires a color image with a Black extra
+        // channel.
+        let black_in_color = if pixel_format.color_type == JxlColorType::Cmyk {
+            let black_channel = decoder_state
                 .file_header
                 .image_metadata
                 .extra_channel_info
                 .iter()
-                .enumerate()
-                .find(|x| x.1.ec_type == ExtraChannel::Alpha);
-            let alpha_extra_channel = alpha_channel_info.map(|x| x.0 + 3);
-            let alpha_in_color = if pixel_format.color_type.has_alpha() {
-                alpha_extra_channel
-            } else {
-                None
-            };
-            let source_alpha_associated =
-                alpha_channel_info.is_some_and(|(_, info)| info.alpha_associated());
-            if pixel_format.color_type.is_grayscale() && num_color_channels == 3 {
-                return Err(Error::NotGrayscale);
+                .position(|info| info.ec_type == ExtraChannel::Black);
+            match (num_color_channels, black_channel) {
+                (3, Some(index)) => Some(index + 3),
+                _ => return Err(Error::NotCmyk),
             }
-            let fill_opaque_alpha = pixel_format.color_type.has_alpha() && alpha_in_color.is_none();
-
-            let should_premultiply = decoder_state.alpha_mode == AlphaMode::Premultiplied
-                && alpha_extra_channel.is_some()
-                && !source_alpha_associated;
-            let should_unpremultiply = decoder_state.alpha_mode == AlphaMode::Unpremultiplied
-                && alpha_extra_channel.is_some()
-                && source_alpha_associated;
-
-            // For CMYK output, interleave the Black extra channel as the
-            // fourth channel. This requires a color image with a Black extra
-            // channel.
-            let black_in_color = if pixel_format.color_type == JxlColorType::Cmyk {
-                let black_channel = decoder_state
-                    .file_header
-                    .image_metadata
-                    .extra_channel_info
-                    .iter()
-                    .position(|info| info.ec_type == ExtraChannel::Black);
-                match (num_color_channels, black_channel) {
-                    (3, Some(index)) => Some(index + 3),
-                    _ => return Err(Error::NotCmyk),
-                }
-            } else {
-                None
-            };
-            let cmyk_channels;
-            let color_source_channels: &[usize] = if let Some(black) = black_in_color {
-                cmyk_channels = [0, 1, 2, black];
-                &cmyk_channels
-            } else {
-                match (pixel_format.color_type.is_grayscale(), alpha_in_color) {
-                    (true, None) => &[0],
-                    (true, Some(c)) => &[0, c],
-                    (false, None) => &[0, 1, 2],
-                    (false, Some(c)) => &[0, 1, 2, c],
-                }
-            };
-            if let Some(df) = &pixel_format.color_data_format {
-                if (should_premultiply || should_unpremultiply)
-                    && let Some(alpha_channel) = alpha_extra_channel
-                {
-                    let num_output_color_channels = if pixel_format.color_type.is_grayscale() {
-                        1
-                    } else {
-                        3
-                    };
-                    pipeline = pipeline.add_inplace_stage(PremultiplyAlphaStage::new(
-                        0,
-                        num_output_color_channels,
-                        alpha_channel,
-                        should_unpremultiply,
-                    ));
-                }
-                pipeline = pipeline.add_save_stage(
-                    color_source_channels,
-                    output_orientation,
+        } else {
+            None
+        };
+        let cmyk_channels;
+        let color_source_channels: &[usize] = if let Some(black) = black_in_color {
+            cmyk_channels = [0, 1, 2, black];
+            &cmyk_channels
+        } else {
+            match (pixel_format.color_type.is_grayscale(), alpha_in_color) {
+                (true, None) => &[0],
+                (true, Some(c)) => &[0, c],
+                (false, None) => &[0, 1, 2],
+                (false, Some(c)) => &[0, 1, 2, c],
+            }
+        };
+        if let Some(df) = &pixel_format.color_data_format {
+            if (should_premultiply || should_unpremultiply)
+                && let Some(alpha_channel) = alpha_extra_channel
+            {
+                let num_output_color_channels = if pixel_format.color_type.is_grayscale() {
+                    1
+                } else {
+                    3
+                };
+                pipeline = pipeline.add_inplace_stage(PremultiplyAlphaStage::new(
                     0,
-                    pixel_format.color_type,
-                    *df,
-                    fill_opaque_alpha,
-                );
+                    num_output_color_channels,
+                    alpha_channel,
+                    should_unpremultiply,
+                ));
             }
-            let mut save_idx = if pixel_format.color_data_format.is_some() {
-                1
-            } else {
-                0
-            };
-            for i in 0..frame_header.num_extra_channels as usize {
-                if let Some(df) = &pixel_format.extra_channel_format[i] {
-                    pipeline = pipeline.add_save_stage(
-                        &[3 + i],
-                        output_orientation,
-                        save_idx,
-                        JxlColorType::Grayscale,
-                        *df,
-                        false,
-                    );
-                    save_idx += 1;
-                }
+            pipeline = pipeline.add_save_stage(
+                color_source_channels,
+                output_orientation,
+                0,
+                pixel_format.color_type,
+                *df,
+                fill_opaque_alpha,
+                Some(decoder_state.output_viewport),
+            );
+        }
+        let mut save_idx = if pixel_format.color_data_format.is_some() {
+            1
+        } else {
+            0
+        };
+        for (i, df) in pixel_format.extra_channel_format.iter().enumerate() {
+            if let Some(df) = df {
+                pipeline = pipeline.add_save_stage(
+                    &[3 + i],
+                    output_orientation,
+                    save_idx,
+                    JxlColorType::Grayscale,
+                    *df,
+                    false,
+                    Some(decoder_state.output_viewport),
+                );
+                save_idx += 1;
             }
         }
         pipeline.build()
+    }
+
+    fn add_downsampling_stage<T: RenderPipeline>(
+        pipeline: RenderPipelineBuilder<T>,
+        decoder_state: &DecoderState,
+        header: &FrameHeader,
+        input_shift: u32,
+        output_shift: u32,
+    ) -> RenderPipelineBuilder<T> {
+        assert!(input_shift < output_shift);
+
+        let alpha = (0..3 + header.num_extra_channels as usize)
+            .map(|c| {
+                let info = if c < 3 {
+                    &header.blending_info
+                } else {
+                    &header.ec_blending_info[c - 3]
+                };
+                let ec_alpha_channel = info.alpha_channel as usize;
+                let ac = 3 + ec_alpha_channel;
+                let premultiplied = info.mode == BlendingMode::Blend
+                    && decoder_state.extra_channel_info()[ec_alpha_channel].alpha_associated();
+                (header.num_extra_channels != 0
+                    && c != ac
+                    && !premultiplied
+                    && matches!(
+                        info.mode,
+                        BlendingMode::Blend | BlendingMode::AlphaWeightedAdd
+                    ))
+                .then_some((ac, info.clamp))
+            })
+            .collect();
+
+        // TODO(tirr-c): This prevents channel pruning by making all-to-all channel connection.
+        // This could be optimized by grouping channels within alpha channel dependency graph.
+        pipeline.add_downsample_stage(DownsampleStage::new(
+            (output_shift - input_shift) as u8,
+            alpha,
+        ))
     }
 
     pub fn prepare_render_pipeline(

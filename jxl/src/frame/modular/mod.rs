@@ -14,6 +14,8 @@ use crate::bit_reader::BitReader;
 use crate::error::{Error, Result};
 use crate::frame::block_context_map::BlockContextMap;
 use crate::frame::modular::buffers::{ModularBuffer, ModularChannel};
+use crate::frame::modular::decode::TreeScratch;
+use crate::frame::modular::transforms::smooth_squeeze::SmoothUpsampleScratch;
 use crate::frame::modular::transforms::step::{TransformDependency, TransformStepChunk};
 use crate::frame::quantizer::{self, LfQuantFactors, QuantizerParams};
 use crate::frame::{ColorCorrelationParams, DataStatus, HfMetaViews};
@@ -210,31 +212,10 @@ impl ModularBufferInfo {
     }
 }
 
-use std::collections::VecDeque;
-
-use crate::frame::modular::decode::specialized_trees::{LUT_TABLE_SIZE, RangeAndNode};
-use crate::frame::modular::flat_tree::FlatTreeNode;
-use crate::frame::modular::predict::WeightedPredictorScratch;
-use crate::frame::modular::transforms::smooth_squeeze::SmoothUpsampleScratch;
-use crate::frame::modular::tree::TreeNode;
-
-#[derive(Default)]
-struct TreeScratch {
-    pruned_tree: Vec<TreeNode>,
-    pruned_tree_queue: VecDeque<u32>,
-    flat_tree: Vec<FlatTreeNode>,
-    flat_tree_bfs_queue: VecDeque<usize>,
-    lut_stack: Vec<RangeAndNode>,
-    wp_scratch: WeightedPredictorScratch,
-    property_buffer: Vec<i32>,
-    references: Vec<i32>,
-}
-
 pub(crate) struct ScratchSpace {
     smooth_upsample_scratch: SmoothUpsampleScratch,
     palette_row_scratch: [Vec<i32>; 4],
     decode_row_scratch: [Vec<i32>; 3],
-    tree_lut_scratch: Box<[u8; LUT_TABLE_SIZE]>,
     hsqueeze_i16_scratch: Box<[i16; 2048]>,
     pub(crate) lz77_window: Vec<u32>,
     tree_scratch: TreeScratch,
@@ -252,7 +233,6 @@ impl ScratchSpace {
             smooth_upsample_scratch: SmoothUpsampleScratch::default(),
             palette_row_scratch: [vec![], vec![], vec![], vec![]],
             decode_row_scratch: [vec![], vec![], vec![]],
-            tree_lut_scratch: crate::util::box_array(0u8),
             hsqueeze_i16_scratch: crate::util::box_array(0i16),
             lz77_window: Vec::new(),
             tree_scratch: TreeScratch::default(),
@@ -474,14 +454,7 @@ impl FullModularImage {
                         .info
                         .is_meta_or_small(frame_header.group_dim())
                 })
-                .filter(|x| {
-                    let info = &buffer_info[x.1].info;
-                    info.is_shift_in_range(3, usize::MAX) && {
-                        let shift = info.shift.unwrap();
-                        let dim = ModularGridKind::Lf.grid_dim(frame_header, shift);
-                        dim.0 > 0 && dim.1 > 0
-                    }
-                })
+                .filter(|x| buffer_info[x.1].info.is_shift_in_range(3, usize::MAX))
                 .map(|x| x.1)
                 .collect(),
         );
@@ -497,12 +470,9 @@ impl FullModularImage {
                             .is_meta_or_small(frame_header.group_dim())
                     })
                     .filter(|x| {
-                        let info = &buffer_info[x.1].info;
-                        info.is_shift_in_range(min_shift, max_shift) && {
-                            let shift = info.shift.unwrap();
-                            let dim = ModularGridKind::Hf.grid_dim(frame_header, shift);
-                            dim.0 > 0 && dim.1 > 0
-                        }
+                        buffer_info[x.1]
+                            .info
+                            .is_shift_in_range(min_shift, max_shift)
                     })
                     .map(|x| x.1)
                     .collect(),
@@ -538,7 +508,7 @@ impl FullModularImage {
             &section_buffer_indices,
             &mut buffer_info,
             modular_color_channels,
-        );
+        )?;
 
         #[cfg(feature = "tracing")]
         for (i, bi) in buffer_info.iter().enumerate() {
@@ -697,7 +667,9 @@ impl FullModularImage {
         frame_header: &FrameHeader,
         global_tree: &Option<Tree>,
         br: &mut BitReader,
-        pass_to_pipeline: Option<&dyn Fn(usize, usize, bool, OwnedRawImage) -> Result<()>>,
+        pass_to_pipeline: Option<
+            &dyn Fn(usize, usize, bool, (usize, usize), OwnedRawImage) -> Result<()>,
+        >,
     ) -> Result<()> {
         if self.buffer_info.is_empty() {
             info!("No modular channels to decode");
@@ -921,7 +893,7 @@ impl FullModularImage {
         frame_header: &FrameHeader,
         tfm: usize,
         scratch_space: &mut ScratchSpace,
-        pass_to_pipeline: &dyn Fn(usize, usize, bool, OwnedRawImage) -> Result<()>,
+        pass_to_pipeline: &dyn Fn(usize, usize, bool, (usize, usize), OwnedRawImage) -> Result<()>,
     ) -> Result<()> {
         self.transform_steps[tfm].do_run(
             frame_header,
@@ -941,7 +913,7 @@ impl FullModularImage {
     pub fn run_transforms(
         &self,
         frame_header: &FrameHeader,
-        pass_to_pipeline: &dyn Fn(usize, usize, bool, OwnedRawImage) -> Result<()>,
+        pass_to_pipeline: &dyn Fn(usize, usize, bool, (usize, usize), OwnedRawImage) -> Result<()>,
     ) -> Result<()> {
         let mut scratch_space = self.recycler.modular_scratch.get();
         loop {

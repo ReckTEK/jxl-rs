@@ -7,6 +7,7 @@
 mod macros;
 
 mod api;
+mod compare_crop;
 mod compare_incremental;
 mod compare_modular;
 #[cfg(not(any(target_family = "wasm", target_arch = "wasm32")))]
@@ -343,6 +344,7 @@ declare_test_file!(
     conformance_test_images_upsampling_5,
     "conformance_test_images/upsampling_5.jxl"
 );
+declare_test_file!(crop2x_small, "crop2x_small.jxl");
 declare_test_file!(cropped_traffic_light, "cropped_traffic_light.jxl");
 declare_test_file!(ec_dim_shift_no_upsampling, "ec_dim_shift_no_upsampling.jxl");
 declare_test_file!(ec_upsampling8_multi_group, "ec_upsampling8_multi_group.jxl");
@@ -552,9 +554,16 @@ declare_test_file!(
 );
 declare_test_file!(spline_on_first_frame, "spline_on_first_frame.jxl");
 declare_test_file!(splines, "splines.jxl");
+// Lossless gradients encoded by libjxl with 128px groups, exercising 1px squeeze tiles.
+declare_test_file!(squeeze_1px_tiles_wide, "squeeze_1px_tiles_wide.jxl");
+declare_test_file!(squeeze_1px_tiles_tall, "squeeze_1px_tiles_tall.jxl");
 declare_test_file!(squeeze_alpha, "squeeze_alpha.jxl");
 declare_test_file!(squeeze_edge, "squeeze_edge.jxl");
 declare_test_file!(squeeze_empty_residual, "squeeze_empty_residual.jxl");
+declare_test_file!(
+    squeeze_partial_last_group,
+    "squeeze_2049x257_corner_patch.jxl"
+);
 declare_test_file!(
     stp2_520x260_d25_e6,
     "stp2_520x260_d25_e6.jxl",
